@@ -2,7 +2,7 @@
 # Інструкція з налаштування: у повідомленні від Claude.
 # Що потрібно задати (Settings -> Secrets and variables -> Actions):
 #   Secrets:   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (7 типово, off вимикає), WEATHER (off вимикає погоду)
+#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (7 типово, off вимикає), WEATHER (off вимикає погоду), RATES (off прибирає курси)
 
 name: Графік світла Львів
 
@@ -37,6 +37,7 @@ jobs:
           LOE_GROUP: ${{ vars.LOE_GROUP }}
           MORNING_HOUR: ${{ vars.MORNING_HOUR }}
           WEATHER: ${{ vars.WEATHER }}
+          RATES: ${{ vars.RATES }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PY'
@@ -50,8 +51,8 @@ jobs:
           #   3) якщо графік зʼявився або змінився, надсилає в сімейний чат картинку й короткий текст,
           #      а своє попереднє повідомлення про цей день видаляє (у чаті лишається тільки актуальне);
           #   4) зранку надсилає зведення на день, якщо сьогодні є відключення;
-          #   5) одразу після нього окремим повідомленням: погода у Львові й поради, як одягнутися
-          #      дітям і дорослим уранці, в обід і ввечері;
+          #   5) одразу після нього окремим повідомленням: погода у Львові, поради, як одягнутися
+          #      уранці, в обід і ввечері, і курс долара та євро (НБУ й готівковий ринок);
           #   6) якщо близько години не може отримати графік, попереджає групу.
           #
           # Лише стандартна бібліотека Python, нічого встановлювати не треба.
@@ -62,6 +63,7 @@ jobs:
           #   змінна LOE_GROUP           ваша група, напр. 3.2 (необовʼязково; без неї бот пише про всі групи)
           #   змінна MORNING_HOUR        година ранкового зведення й погоди, типово 7; off вимикає обидва
           #   змінна WEATHER             off вимикає повідомлення про погоду
+          #   змінна RATES               off прибирає курси валют із ранкового повідомлення
 
           import datetime as dt
           import hashlib
@@ -276,23 +278,13 @@ jobs:
                           "wind_gusts_10m", "cloud_cover", "weather_code", "uv_index"]
           PERIODS = [("🌅", "Ранок", "зранку", 7, 10), ("🏙", "Обід", "в обід", 12, 15), ("🌆", "Вечір", "увечері", 17, 20)]
           # поріг температури для одягу (°C, див. "dress" нижче) -> що вдягнути
-          OUTFIT_KIDS = [
-              (-15, "пуховик або комбінезон, термобілизна й фліс, утеплені штани, тепла шапка, шарф, теплі рукавиці, зимові чоботи"),
-              (-5, "пуховик, термобілизна або тепла кофта, утеплені штани, тепла шапка, шарф, рукавиці, зимові чоботи"),
-              (2, "зимова куртка, кофта, утеплені штани, шапка, шарф, рукавиці, зимове взуття"),
-              (8, "тепла демісезонна куртка, кофта, шапка, рукавички, закрите взуття"),
+          OUTFIT = [
+              (-15, "пуховик, термобілизна, теплий светр, утеплені штани, тепла шапка, шарф, теплі рукавиці, зимове взуття"),
+              (-5, "пуховик, тепла кофта або светр, утеплені штани, шапка, шарф, рукавиці, зимове взуття"),
+              (2, "зимова куртка, светр або кофта, шапка, шарф, рукавички, зимове взуття"),
+              (8, "тепла демісезонна куртка, светр або кофта, шапка, закрите взуття"),
               (14, "легка куртка або вітровка, кофта, закрите взуття"),
               (19, "кофта або худі, штани, кросівки"),
-              (24, "футболка, легка кофта з собою"),
-              (99, "футболка й шорти, панама, вода з собою"),
-          ]
-          OUTFIT_ADULTS = [
-              (-15, "пуховик, термобілизна, теплий светр, тепла шапка, шарф, теплі рукавички, зимове взуття"),
-              (-5, "пуховик або зимове пальто, светр, шапка, шарф, рукавички, зимове взуття"),
-              (2, "зимова куртка, светр, шапка, шарф, рукавички"),
-              (8, "демісезонна куртка або пальто, светр, тонка шапка"),
-              (14, "легка куртка або тренч, кофта"),
-              (19, "кофта, сорочка або легкий светр"),
               (24, "футболка, легка кофта на вечір"),
               (99, "легкий одяг, головний убір, вода з собою"),
           ]
@@ -414,7 +406,7 @@ jobs:
                   out.append("гроза: краще перечекати в приміщенні")
               gear = {"дощ": "парасолька або дощовик, непромокальне взуття",
                       "мокрий сніг": "непромокальні куртка й взуття",
-                      "сніг": "дітям непромокальні штани й рукавиці"}.get(s["ptype"])
+                      "сніг": "непромокальні штани й рукавиці"}.get(s["ptype"])
               if gear:
                   out.append(gear if s["likely"] else "про всяк випадок " + gear)
               if s["slippery"]:
@@ -438,7 +430,7 @@ jobs:
               return "похмуро"
 
 
-          def build_weather(hourly, day, now):
+          def build_weather(hourly, day, now, extra=None):
               periods = []
               for emoji, name, when, start, end in PERIODS:
                   s = summarize_weather(hourly, _hours(hourly, day, start, end))
@@ -485,19 +477,91 @@ jobs:
                   if word:
                       head += f", {word}"
                   lines.append(head)
-                  kids, adults = _outfit(OUTFIT_KIDS, s["dress"]), _outfit(OUTFIT_ADULTS, s["dress"])
-                  if prev and prev[1] == (kids, adults):
-                      lines.append(f"👕 одяг як {prev[0]}")
-                  else:
-                      lines.append(f"🧒 Дітям: {kids}")
-                      lines.append(f"🧑 Дорослим: {adults}")
+                  wear = _outfit(OUTFIT, s["dress"])
+                  lines.append(f"👕 одяг як {prev[0]}" if prev and prev[1] == wear else f"👕 {wear}")
                   extras = _extras(s)
                   if extras:
                       lines.append("➕ " + "; ".join(extras))
                   lines.append("")
-                  prev = (when, (kids, adults))
+                  prev = (when, wear)
+              if extra:
+                  lines += [extra, ""]
               lines.append("<i>Прогноз: ECMWF, DWD ICON, Météo-France · "
                            "<a href=\"https://open-meteo.com/\">Open-Meteo.com</a></i>")
+              return "\n".join(lines)
+
+
+          # ------------------------------------------------------------ курси валют
+
+          # Відкриті дані НБУ, без ключа й реєстрації:
+          #   exchangenew  офіційний курс НБУ (його рахують за торгами на міжбанку, тож він близький до міжбанку);
+          #   kursf        середньозважений курс реальних готівкових угод у банках і обмінниках за минулий день.
+          NBU_RATE_URL = "https://bank.gov.ua/NBUStatService/v1/statdirectory/exchangenew"
+          NBU_CASH_URL = "https://bank.gov.ua/NBUStatService/v1/statdirectory/kursf"
+          CURRENCIES = [("USD", "840", "🇺🇸"), ("EUR", "978", "🇪🇺")]
+
+
+          def _nbu_official(day):
+              data = http_get(f"{NBU_RATE_URL}?json&date={day:%Y%m%d}", cache_bust=False)
+              return {r["cc"]: float(r["rate"]) for r in (data if isinstance(data, list) else [])
+                      if isinstance(r, dict) and r.get("cc") in ("USD", "EUR") and r.get("rate")}
+
+
+          def _nbu_cash(day):
+              data = http_get(f"{NBU_CASH_URL}?date={day:%Y%m%d}&period=d&json", cache_bust=False)
+              out = {}
+              for r in data if isinstance(data, list) else []:
+                  if not isinstance(r, dict) or r.get("id_api") not in ("AvgKursBuy", "AvgKursSel") or r.get("value") is None:
+                      continue
+                  for cc, code, _ in CURRENCIES:
+                      if str(r.get("r030")) == code:
+                          out.setdefault(cc, {})["buy" if r["id_api"] == "AvgKursBuy" else "sell"] = float(r["value"])
+              return {cc: v for cc, v in out.items() if "buy" in v and "sell" in v}
+
+
+          def fetch_rates(today):
+              """Кожне джерело окремо: якщо одне не відповіло, решта все одно потрапить у повідомлення."""
+              rates = {}
+              try:
+                  rates["official"] = _nbu_official(today)
+                  rates["prev"] = _nbu_official(today - dt.timedelta(days=1))
+              except Exception as e:  # noqa: BLE001
+                  log_warning(f"Не вдалося отримати офіційний курс НБУ ({e})")
+              try:
+                  for back in range(1, 6):  # за вихідні й свята даних немає: беремо останній робочий день
+                      day = today - dt.timedelta(days=back)
+                      cash = _nbu_cash(day)
+                      if cash:
+                          rates["cash"], rates["cash_day"] = cash, day
+                          break
+              except Exception as e:  # noqa: BLE001
+                  log_warning(f"Не вдалося отримати готівковий курс ({e})")
+              return rates
+
+
+          def _uah(value):
+              return f"{value:.2f}".replace(".", ",")
+
+
+          def build_rates(rates):
+              official, prev, cash = rates.get("official") or {}, rates.get("prev") or {}, rates.get("cash") or {}
+              if not official and not cash:
+                  return None
+              lines = ["💵 <b>Курс</b>"]
+              for cc, _, flag in CURRENCIES:
+                  parts = []
+                  if cc in official:
+                      part = f"НБУ {_uah(official[cc])}"
+                      diff = official[cc] - prev[cc] if cc in prev else 0
+                      if abs(diff) >= 0.005:
+                          part += f" {'↑' if diff > 0 else '↓'}{_uah(abs(diff))}"
+                      parts.append(part)
+                  if cc in cash:
+                      parts.append(f"готівка {_uah(cash[cc]['buy'])} / {_uah(cash[cc]['sell'])}")
+                  if parts:
+                      lines.append(f"{flag} {cc}: " + " · ".join(parts))
+              if cash:
+                  lines.append(f"<i>Готівка: середній курс купівлі / продажу в банках і обмінниках за {rates['cash_day']:%d.%m}</i>")
               return "\n".join(lines)
 
 
@@ -818,7 +882,7 @@ jobs:
               return DEFAULT_MORNING_HOUR
 
 
-          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR, weather_on=True):
+          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR, weather_on=True, rates_on=True):
               state = load_state()
               state["heartbeat"] = now.strftime("%Y-%m")  # раз на місяць комміт, щоб GitHub не вимкнув розклад
               sender = Sender(token, chat_id)
@@ -833,7 +897,7 @@ jobs:
               try:
                   code = schedule_step(state, sender, forget, group, manual, now, morning_hour)
                   if weather_on:
-                      weather_step(state, sender, forget, manual, now, morning_hour)
+                      weather_step(state, sender, forget, manual, now, morning_hour, rates_on)
                   return code
               except TelegramError as e:
                   hint = ""
@@ -924,17 +988,24 @@ jobs:
               return 0
 
 
-          def weather_step(state, sender, forget, manual, now, morning_hour):
+          def weather_step(state, sender, forget, manual, now, morning_hour, rates_on=True):
               """Ранкова погода окремим повідомленням. Кнопка Run workflow теж її надсилає (після 18:00 на завтра)."""
               due = morning_due(state, "weather_morning", now, morning_hour)
               if not (due or manual):
                   return
               day = now.date() if (due or now.hour < 18) else now.date() + dt.timedelta(days=1)
               try:
-                  text = build_weather(fetch_weather(), day, now)
+                  hourly = fetch_weather()
               except Exception as e:  # noqa: BLE001
                   log_warning(f"Не вдалося отримати погоду, спробую під час наступної перевірки ({e})")
                   return
+              extra = None
+              if rates_on:
+                  try:
+                      extra = build_rates(fetch_rates(now.date()))
+                  except Exception as e:  # noqa: BLE001
+                      log_warning(f"Курси валют пропущено ({e})")
+              text = build_weather(hourly, day, now, extra)
               if not text:
                   log_warning("У прогнозі погоди немає потрібних годин, спробую пізніше")
                   return
@@ -954,13 +1025,14 @@ jobs:
               manual = os.environ.get("MANUAL_RUN", "").strip().lower() == "true"
               morning_hour = parse_morning_hour(os.environ.get("MORNING_HOUR", ""))
               weather_on = os.environ.get("WEATHER", "").strip().lower() not in ("off", "no", "ні", "вимк", "-")
+              rates_on = os.environ.get("RATES", "").strip().lower() not in ("off", "no", "ні", "вимк", "-")
               if not token:  # без помилки, щоб GitHub не засипав листами, поки бот ще не налаштований
                   log_warning("Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   summary("❌ Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   return 0
               if not chat_id:
                   return announce_chat_ids(token)
-              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour, weather_on)
+              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour, weather_on, rates_on)
 
 
           if __name__ == "__main__":
