@@ -1,0 +1,604 @@
+# Бот графіків відключень світла Львівобленерго для сімейного чату в Telegram.
+# Інструкція з налаштування: у повідомленні від Claude.
+# Що потрібно задати (Settings -> Secrets and variables -> Actions):
+#   Secrets:   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+#   Variables: LOE_GROUP (необовʼязково, напр. 3.2)
+
+name: Графік світла Львів
+
+on:
+  schedule:
+    # кожні 10 хвилин (не рівно на :00, бо тоді GitHub частіше запізнюється)
+    - cron: "4,14,24,34,44,54 * * * *"
+  workflow_dispatch:  # кнопка Run workflow: надіслати поточний графік просто зараз
+
+permissions:
+  contents: write  # лише щоб зберігати state.json (памʼять бота) у репозиторії
+
+concurrency:
+  group: svitlo-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.ref }}  # найсвіжіший стан, а не той, що був на момент постановки в чергу
+
+      - name: Перевірити графік
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LOE_GROUP: ${{ vars.LOE_GROUP }}
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          python3 - <<'PY'
+          #!/usr/bin/env python3
+          # Сімейний бот: графіки відключень світла Львівобленерго -> Telegram.
+          #
+          # Запускається на GitHub Actions кожні 10 хвилин. За один запуск:
+          #   1) бере графіки на сьогодні й завтра з api.loe.lviv.ua
+          #      (те саме джерело, з якого показує графік сайт poweron.loe.lviv.ua);
+          #   2) порівнює з тим, що вже надсилав (файл state.json у репозиторії);
+          #   3) якщо графік зʼявився або змінився, надсилає в сімейний чат картинку й короткий текст.
+          #
+          # Лише стандартна бібліотека Python, нічого встановлювати не треба.
+          #
+          # Налаштування (GitHub -> Settings -> Secrets and variables -> Actions):
+          #   секрет TELEGRAM_BOT_TOKEN  токен бота від @BotFather (обовʼязково)
+          #   секрет TELEGRAM_CHAT_ID    ID сімейного чату (бот сам підкаже його, див. інструкцію)
+          #   змінна LOE_GROUP           ваша група, напр. 3.2 (необовʼязково; без неї бот пише про всі групи)
+
+          import datetime as dt
+          import html
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+          from zoneinfo import ZoneInfo
+
+          KYIV = ZoneInfo("Europe/Kyiv")
+          API = "https://api.loe.lviv.ua"
+          ITEM_URLS = [API + "/api/menu_items/238", API + "/api/menu_items/256"]  # «Сьогодні», «Завтра»
+          MENU_URL = API + "/api/menus?page=1&type=photo-grafic"  # запасний варіант: великий список з архівом
+          SITE = "https://poweron.loe.lviv.ua/"
+          STATE_FILE = os.environ.get("STATE_FILE") or "state.json"
+          USER_AGENT = "Mozilla/5.0 (compatible; family-svitlo-bot)"
+          QUIET_FROM, QUIET_TO = 23, 7  # з 23:00 до 07:00 повідомлення приходять без звуку
+          FAIL_ALERT_AFTER = 6  # стільки невдалих перевірок поспіль (близько години), і GitHub надішле лист
+          WEEKDAYS = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
+
+          DATE_RE = re.compile(r"^Графік.*?(\d{2})\.(\d{2})\.(\d{4})", re.I)
+          ASOF_RE = re.compile(r"станом\s+на\s+(\d{1,2}:\d{2})", re.I)
+          GROUP_RE = re.compile(r"^Груп[аи]\s*(\d+\.\d+)\.?\s*(.*)$", re.I)
+          INTERVAL_RE = re.compile(r"з\s*(\d{1,2}:\d{2})\s*(?:до|по)\s*(\d{1,2}:\d{2})", re.I)
+          POWER_ON_RE = re.compile(r"електроенергія\s+є", re.I)
+          IMAGE_PATH_RE = re.compile(r"^/media/[\w.\-]+\.(?:png|jpe?g|webp)$", re.I)
+
+
+          # ------------------------------------------------------------ повідомлення в GitHub
+
+          def _gh_escape(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+          def log_warning(text):
+              print(f"::warning::{_gh_escape(text)}", flush=True)
+
+
+          def log_error(text):
+              print(f"::error::{_gh_escape(text)}", flush=True)
+
+
+          def summary(markdown):
+              """Короткий звіт на сторінці запуску в GitHub (вкладка Actions)."""
+              print(markdown, flush=True)
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as f:
+                      f.write(markdown + "\n")
+
+
+          # ------------------------------------------------------------ дані Львівобленерго
+
+          def http_get(url, binary=False, tries=3):
+              last = None
+              for attempt in range(tries):
+                  if attempt:
+                      time.sleep(4 * attempt)
+                  full = url
+                  if not binary:  # обходимо кеш, щоб бачити найсвіжіший графік
+                      full += ("&" if "?" in url else "?") + f"_={int(time.time())}"
+                  req = urllib.request.Request(full, headers={
+                      "User-Agent": USER_AGENT,
+                      "Accept": "*/*" if binary else "application/ld+json, application/json",
+                      "Cache-Control": "no-cache",
+                  })
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          data = resp.read(12_000_000)
+                      return data if binary else json.loads(data.decode("utf-8"))
+                  except urllib.error.HTTPError as e:
+                      last = f"HTTP {e.code}"
+                      if e.code in (400, 401, 404):
+                          break
+                  except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+                      last = str(e)
+              raise RuntimeError(f"{url}: {last}")
+
+
+          def html_to_lines(raw):
+              text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</h\d>", "\n", raw or "")
+              text = re.sub(r"<[^>]+>", " ", text)
+              text = html.unescape(text).replace("\xa0", " ")
+              # якщо кілька груп злиплися в один рядок, розділяємо їх
+              text = re.sub(r"(?=Груп[аи]\s*\d+\.\d+)", "\n", text)
+              lines = (re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines())
+              return [ln for ln in lines if ln]
+
+
+          def pick_image(item):
+              """Шлях до картинки графіка. Мобільна (вертикальна) версія краще читається з телефона."""
+              found = []
+              for key in ("slug", "imageUrl"):
+                  value = item.get(key)
+                  if isinstance(value, str) and IMAGE_PATH_RE.match(value):
+                      found.append(value)
+              found.sort(key=lambda p: 0 if "mobile" in p.lower() else 1)
+              return found[0] if found else ""
+
+
+          def parse_item(item):
+              """Один пункт меню -> {"2026-12-19": {"as_of": "14:03", "groups": {"1.1": "..."}, "image": "/media/..."}}"""
+              days = {}
+              current = None
+              image = pick_image(item)
+              for line in html_to_lines(item.get("rawHtml") or item.get("rawMobileHtml") or ""):
+                  m = DATE_RE.search(line)
+                  if m:
+                      day, month, year = (int(x) for x in m.groups())
+                      try:
+                          key = dt.date(year, month, day).isoformat()
+                      except ValueError:
+                          current = None
+                          continue
+                      current = days.setdefault(key, {"as_of": None, "groups": {}, "image": image})
+                      continue
+                  if current is None:
+                      continue
+                  m = ASOF_RE.search(line)
+                  if m and not current["as_of"]:
+                      current["as_of"] = m.group(1)
+                      continue
+                  m = GROUP_RE.match(line)
+                  if m:
+                      current["groups"][m.group(1)] = m.group(2).strip()
+              return days
+
+
+          def top_level_items(payload):
+              """Пункти меню верхнього рівня («Сьогодні», «Завтра»). Архів лежить у children, його не беремо."""
+              if isinstance(payload, dict) and ("rawHtml" in payload or "rawMobileHtml" in payload):
+                  return [payload]
+              if isinstance(payload, dict):
+                  menus = payload.get("hydra:member") or payload.get("member") or []
+              elif isinstance(payload, list):
+                  menus = payload
+              else:
+                  menus = []
+              items = []
+              for menu in menus:
+                  if isinstance(menu, dict):
+                      items.extend(i for i in (menu.get("menuItems") or []) if isinstance(i, dict))
+              return items
+
+
+          def fetch_schedules():
+              days, failed = {}, False
+              for i, url in enumerate(ITEM_URLS):
+                  if i:
+                      time.sleep(1)
+                  try:
+                      for key, value in parse_item(http_get(url)).items():
+                          days.setdefault(key, value)
+                  except Exception as e:  # noqa: BLE001
+                      print(f"[увага] {e}", file=sys.stderr)
+                      failed = True
+              if failed:
+                  try:
+                      for item in top_level_items(http_get(MENU_URL)):
+                          for key, value in parse_item(item).items():
+                              days.setdefault(key, value)
+                  except Exception as e:  # noqa: BLE001
+                      if not days:
+                          raise RuntimeError(f"сайт Львівобленерго не відповідає ({e})") from None
+              return days
+
+
+          def download_image(path):
+              if not path or not IMAGE_PATH_RE.match(path):
+                  return None
+              try:
+                  return http_get(API + path, binary=True, tries=2)
+              except Exception as e:  # noqa: BLE001
+                  log_warning(f"Не вдалося завантажити картинку графіка, надішлю лише текст ({e})")
+                  return None
+
+
+          # ------------------------------------------------------------ текст повідомлення
+
+          def intervals(text):
+              return INTERVAL_RE.findall(text or "")
+
+
+          def _minutes(hhmm):
+              hours, mins = hhmm.split(":")
+              return int(hours) * 60 + int(mins)
+
+
+          def off_minutes(ivs):
+              total = 0
+              for start, end in ivs:
+                  a, b = _minutes(start), _minutes(end)
+                  total += (b - a) if b > a else (b + 24 * 60 - a)
+              return total
+
+
+          def fmt_duration(mins):
+              hours, rest = divmod(mins, 60)
+              if not hours:
+                  return f"{rest} хв"
+              return f"{hours} год" + (f" {rest} хв" if rest else "")
+
+
+          def short_status(text):
+              """«18:00–20:00», «світло є» або сам текст, якщо формат незнайомий."""
+              ivs = intervals(text)
+              if ivs:
+                  return ", ".join(f"{a}–{b}" for a, b in ivs)
+              if POWER_ON_RE.search(text or ""):
+                  return "світло є"
+              return (text or "немає даних").rstrip(".")
+
+
+          def day_title(key, now):
+              day = dt.date.fromisoformat(key)
+              relative = {0: "сьогодні", 1: "завтра"}.get((day - now.date()).days)
+              base = f"{day:%d.%m} ({WEEKDAYS[day.weekday()]})"
+              return f"{relative}, {base}" if relative else base
+
+
+          def fingerprint(day, group):
+              groups = day["groups"]
+              if group and group in groups:
+                  return groups[group]
+              if groups:
+                  return json.dumps(groups, ensure_ascii=False, sort_keys=True)
+              return "img:" + (day.get("image") or "")
+
+
+          def build_message(key, day, old_groups, group, now, changed):
+              esc = html.escape
+              title = day_title(key, now)
+              lines = [f"🔄 <b>Графік на {title} змінено</b>" if changed else f"⚡ <b>Графік на {title}</b>", ""]
+              groups = day["groups"]
+
+              if group and group in groups:
+                  text = groups[group]
+                  ivs = intervals(text)
+                  lines.append(f"<b>Група {esc(group)}</b>")
+                  if ivs:
+                      lines.append(f"🔴 Без світла: {esc(short_status(text))} ({fmt_duration(off_minutes(ivs))})")
+                  elif POWER_ON_RE.search(text):
+                      lines.append("🟢 Світло буде весь день")
+                  else:
+                      lines.append(f"⚪ {esc(text)}")
+                  old = (old_groups or {}).get(group)
+                  if changed and old is not None and old != text:
+                      lines.append(f"Було: <s>{esc(short_status(old))}</s>")
+              elif groups:
+                  old_groups = old_groups or {}
+                  quiet = []
+                  for name in sorted(groups, key=lambda g: [int(x) for x in g.split(".")]):
+                      text = groups[name]
+                      mark = " ✏️" if changed and name in old_groups and old_groups[name] != text else ""
+                      if intervals(text):
+                          lines.append(f"🔴 {esc(name)} — {esc(short_status(text))}{mark}")
+                      elif POWER_ON_RE.search(text):
+                          if mark:
+                              lines.append(f"🟢 {esc(name)} — світло є{mark}")
+                          else:
+                              quiet.append(name)
+                      else:
+                          lines.append(f"⚪ {esc(name)} — {esc(text)}{mark}")
+                  if quiet and len(quiet) == len(groups):
+                      lines.append("🟢 Відключень немає в жодній групі")
+                  elif quiet:
+                      lines.append("🟢 Решта груп — світло є")
+                  if group:
+                      lines.append(f"(групи {esc(group)} у графіку не знайдено)")
+              else:
+                  lines.append("Текстового графіка немає, дивіться картинку.")
+
+              footer = f"<a href=\"{SITE}\">poweron.loe.lviv.ua</a>"
+              if day.get("as_of"):
+                  footer = f"<i>станом на {esc(day['as_of'])}</i> · " + footer
+              lines += ["", footer]
+              return "\n".join(lines)
+
+
+          # ------------------------------------------------------------ Telegram
+
+          class TelegramError(RuntimeError):
+              def __init__(self, method, code, description, parameters=None):
+                  super().__init__(f"Telegram {method}: {code} {description}")
+                  self.code = code
+                  self.description = description or ""
+                  self.parameters = parameters or {}
+
+
+          def _multipart(fields, files):
+              boundary = "----svitlo" + uuid.uuid4().hex
+              out = []
+              for name, value in fields.items():
+                  out.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n".encode())
+                  out.append(str(value).encode("utf-8") + b"\r\n")
+              for name, (filename, data, ctype) in files.items():
+                  out.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; "
+                              f"filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n").encode())
+                  out.append(data + b"\r\n")
+              out.append(f"--{boundary}--\r\n".encode())
+              return b"".join(out), f"multipart/form-data; boundary={boundary}"
+
+
+          def tg_call(token, method, fields, files=None):
+              url = f"https://api.telegram.org/bot{token}/{method}"
+              if files:
+                  body, ctype = _multipart(fields, files)
+              else:
+                  body, ctype = urllib.parse.urlencode(fields).encode(), "application/x-www-form-urlencoded"
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as e:
+                      try:
+                          payload = json.loads(e.read().decode("utf-8"))
+                      except ValueError:
+                          payload = {}
+                      params = payload.get("parameters") or {}
+                      if e.code == 429 and attempt < 2:
+                          time.sleep(min(int(params.get("retry_after", 5)), 30))
+                          continue
+                      raise TelegramError(method, e.code, payload.get("description", ""), params) from None
+                  except (urllib.error.URLError, TimeoutError, OSError) as e:
+                      if attempt < 2:
+                          time.sleep(5)
+                          continue
+                      raise TelegramError(method, 0, str(e)) from None
+              raise TelegramError(method, 0, "забагато спроб")
+
+
+          def _plain_len(text):
+              return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+          class Sender:
+              def __init__(self, token, chat_id):
+                  self.token = token
+                  self.chat_id = chat_id
+
+              def _call(self, method, fields, files=None):
+                  try:
+                      return tg_call(self.token, method, dict(fields, chat_id=self.chat_id), files)
+                  except TelegramError as e:
+                      new_id = e.parameters.get("migrate_to_chat_id")
+                      if not new_id:
+                          raise
+                      # група стала «супергрупою» і отримала новий ID
+                      self.chat_id = str(new_id)
+                      log_warning(f"Чат отримав новий ID: {new_id}. Оновіть секрет TELEGRAM_CHAT_ID на це число.")
+                      return tg_call(self.token, method, dict(fields, chat_id=self.chat_id), files)
+
+              def send(self, text, photo=None, silent=False):
+                  base = {"parse_mode": "HTML", "disable_notification": "true" if silent else "false"}
+                  if photo:
+                      fields = dict(base)
+                      caption_fits = _plain_len(text) <= 1000
+                      if caption_fits:
+                          fields["caption"] = text
+                      try:
+                          self._call("sendPhoto", fields, {"photo": ("grafik.png", photo, "image/png")})
+                          if caption_fits:
+                              return
+                      except TelegramError as e:
+                          if e.code != 400 or "chat" in e.description.lower():
+                              raise
+                          log_warning(f"Картинку не прийнято ({e.description}), надсилаю лише текст")
+                  self._call("sendMessage", dict(base, text=text, link_preview_options='{"is_disabled": true}'))
+
+
+          def is_quiet(now):
+              return now.hour >= QUIET_FROM or now.hour < QUIET_TO
+
+
+          # ------------------------------------------------------------ стан
+
+          def load_state():
+              try:
+                  with open(STATE_FILE, encoding="utf-8") as f:
+                      state = json.load(f)
+                  if isinstance(state, dict):
+                      state.setdefault("days", {})
+                      return state
+              except (OSError, ValueError):
+                  pass
+              return {"days": {}}
+
+
+          def save_state(state, today):
+              keep_from = (today - dt.timedelta(days=3)).isoformat()
+              state["days"] = {k: v for k, v in sorted(state.get("days", {}).items()) if k >= keep_from}
+              with open(STATE_FILE, "w", encoding="utf-8") as f:
+                  json.dump(state, f, ensure_ascii=False, indent=1, sort_keys=True)
+                  f.write("\n")
+
+
+          # ------------------------------------------------------------ пошук ID чату
+
+          def announce_chat_ids(token):
+              """Поки немає TELEGRAM_CHAT_ID: бот пише ID просто в сімейну групу (а не в публічний журнал GitHub)."""
+              try:
+                  me = tg_call(token, "getMe", {})["result"]
+              except TelegramError as e:
+                  summary(f"❌ Токен бота не підходить ({e.description}). Перевірте секрет TELEGRAM_BOT_TOKEN.")
+                  return 1
+              username = me.get("username", "")
+              try:
+                  updates = tg_call(token, "getUpdates", {"timeout": 0}).get("result", [])
+              except TelegramError as e:
+                  summary(f"❌ Не вдалося прочитати повідомлення бота ({e.description}).")
+                  return 1
+              chats = {}
+              for upd in updates:
+                  for key in ("message", "my_chat_member", "edited_message", "chat_member"):
+                      chat = (upd.get(key) or {}).get("chat")
+                      if chat and chat.get("type") in ("group", "supergroup"):
+                          chats[chat["id"]] = chat
+                  if (upd.get("my_chat_member") or {}).get("new_chat_member", {}).get("status") in ("left", "kicked"):
+                      chats.pop(upd["my_chat_member"]["chat"]["id"], None)
+              sent = 0
+              for chat_id in chats:
+                  text = ("👋 Привіт! Я бот графіків відключень світла (Львівобленерго).\n\n"
+                          f"ID цього чату: <code>{chat_id}</code>\n\n"
+                          "Скопіюйте це число разом з мінусом і додайте на GitHub як секрет "
+                          "<b>TELEGRAM_CHAT_ID</b>. Після цього я почну надсилати сюди графіки.")
+                  try:
+                      tg_call(token, "sendMessage", {"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
+                      sent += 1
+                  except TelegramError as e:
+                      log_warning(f"Не вдалося написати в один із чатів: {e.description}")
+              if updates:  # позначаємо оновлення прочитаними, щоб не писати ID повторно
+                  tg_call(token, "getUpdates", {"offset": updates[-1]["update_id"] + 1, "timeout": 0})
+              if sent:
+                  summary(f"✅ Бот @{username} написав ID чату в сімейну групу. Відкрийте Telegram, скопіюйте число "
+                          "й додайте секрет TELEGRAM_CHAT_ID.")
+              else:
+                  summary(f"ℹ️ Бот @{username} ще не бачить жодної групи. Додайте його в сімейну групу, напишіть там "
+                          f"/start@{username} і за хвилину знову натисніть Run workflow.")
+              return 0
+
+
+          # ------------------------------------------------------------ головна логіка
+
+          def normalize_group(raw):
+              m = re.search(r"(\d+)\s*[.,]\s*(\d+)", raw or "")
+              return f"{int(m.group(1))}.{int(m.group(2))}" if m else ""
+
+
+          def check(token, chat_id, group, manual, now):
+              state = load_state()
+              state["heartbeat"] = now.strftime("%Y-%m")  # раз на місяць комміт, щоб GitHub не вимкнув розклад
+              today = now.date()
+              sender = Sender(token, chat_id)
+              silent = is_quiet(now)
+              try:
+                  try:
+                      days = fetch_schedules()
+                  except Exception as e:  # noqa: BLE001
+                      fails = state.get("fail_count", 0) + 1
+                      state["fail_count"] = fails
+                      text = f"Не вдалося отримати графік ({fails} раз поспіль): {e}"
+                      if fails == FAIL_ALERT_AFTER:
+                          log_error(text)
+                          return 1
+                      log_warning(text)
+                      return 0
+                  state["fail_count"] = 0
+
+                  days = {k: v for k, v in days.items()
+                          if 0 <= (dt.date.fromisoformat(k) - today).days <= 2 and (v["groups"] or v["image"])}
+                  if group and days and not any(group in d["groups"] for d in days.values()):
+                      log_warning(f"Групи {group} немає в графіку. Перевірте змінну LOE_GROUP (приклад: 3.2).")
+
+                  sent = 0
+                  for key in sorted(days):
+                      day = days[key]
+                      fp = fingerprint(day, group)
+                      old = state["days"].get(key)
+                      mode = group or "*"
+                      record = {"fp": fp, "mode": mode, "groups": day["groups"], "as_of": day["as_of"]}
+                      same_mode = bool(old) and old.get("mode") == mode
+                      if old and not same_mode and not manual:
+                          state["days"][key] = record  # змінили LOE_GROUP: просто запамʼятовуємо, без повідомлень
+                          continue
+                      changed = same_mode and old.get("fp") != fp
+                      if old and not changed and not manual:
+                          continue
+                      text = build_message(key, day, (old or {}).get("groups"), group, now, changed)
+                      sender.send(text, download_image(day["image"]), silent=silent)
+                      state["days"][key] = record
+                      sent += 1
+
+                  if manual and not sent:
+                      sender.send("✅ Бот працює. Зараз опублікованих графіків немає; щойно зʼявляться, надішлю сюди.")
+                  summary(f"Готово: надіслано повідомлень: {sent}." if sent else "Готово: змін у графіку немає.")
+                  return 0
+              except TelegramError as e:
+                  hint = ""
+                  if "chat not found" in e.description.lower():
+                      hint = " Перевірте секрет TELEGRAM_CHAT_ID і чи бот досі в групі."
+                  elif e.code == 401:
+                      hint = " Перевірте секрет TELEGRAM_BOT_TOKEN."
+                  elif "kicked" in e.description.lower() or "not a member" in e.description.lower():
+                      hint = " Бота видалили з групи: додайте його знову."
+                  log_error(f"Telegram не прийняв повідомлення: {e.description}.{hint}")
+                  return 1
+              finally:
+                  save_state(state, today)
+
+
+          def main():
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              group = normalize_group(os.environ.get("LOE_GROUP", ""))
+              manual = os.environ.get("MANUAL_RUN", "").strip().lower() == "true"
+              if not token:  # без помилки, щоб GitHub не засипав листами, поки бот ще не налаштований
+                  log_warning("Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
+                  summary("❌ Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
+                  return 0
+              if not chat_id:
+                  return announce_chat_ids(token)
+              return check(token, chat_id, group, manual, dt.datetime.now(KYIV))
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      - name: Зберегти памʼять бота
+        if: always()
+        run: |
+          if [ -z "$(git status --porcelain -- state.json)" ]; then
+            echo "Стан не змінився"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git commit -q -m "Памʼять бота: $(date -u +%Y-%m-%dT%H:%MZ)"
+          for i in 1 2 3; do
+            if git push -q; then exit 0; fi
+            sleep $((i * 3))
+            git pull -q --rebase -X theirs
+          done
+          git push -q
