@@ -2,7 +2,7 @@
 # Інструкція з налаштування: у повідомленні від Claude.
 # Що потрібно задати (Settings -> Secrets and variables -> Actions):
 #   Secrets:   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (необовʼязково: 7 типово, off вимикає)
+#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (7 типово, off вимикає), WEATHER (off вимикає погоду)
 
 name: Графік світла Львів
 
@@ -10,6 +10,8 @@ on:
   schedule:
     # кожні 10 хвилин (не рівно на :00, бо тоді GitHub частіше запізнюється)
     - cron: "4,14,24,34,44,54 * * * *"
+    # 07:01 за Києвом: ранкове зведення й погода (04:01 UTC улітку, 05:01 UTC узимку)
+    - cron: "1 4,5 * * *"
   workflow_dispatch:  # кнопка Run workflow: надіслати поточний графік просто зараз
 
 permissions:
@@ -34,6 +36,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LOE_GROUP: ${{ vars.LOE_GROUP }}
           MORNING_HOUR: ${{ vars.MORNING_HOUR }}
+          WEATHER: ${{ vars.WEATHER }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PY'
@@ -47,7 +50,9 @@ jobs:
           #   3) якщо графік зʼявився або змінився, надсилає в сімейний чат картинку й короткий текст,
           #      а своє попереднє повідомлення про цей день видаляє (у чаті лишається тільки актуальне);
           #   4) зранку надсилає зведення на день, якщо сьогодні є відключення;
-          #   5) якщо близько години не може отримати графік, попереджає групу.
+          #   5) одразу після нього окремим повідомленням: погода у Львові й поради, як одягнутися
+          #      дітям і дорослим уранці, в обід і ввечері;
+          #   6) якщо близько години не може отримати графік, попереджає групу.
           #
           # Лише стандартна бібліотека Python, нічого встановлювати не треба.
           #
@@ -55,7 +60,8 @@ jobs:
           #   секрет TELEGRAM_BOT_TOKEN  токен бота від @BotFather (обовʼязково)
           #   секрет TELEGRAM_CHAT_ID    ID сімейного чату (бот сам підкаже його, див. інструкцію)
           #   змінна LOE_GROUP           ваша група, напр. 3.2 (необовʼязково; без неї бот пише про всі групи)
-          #   змінна MORNING_HOUR        година ранкового зведення, типово 7; off вимикає зведення
+          #   змінна MORNING_HOUR        година ранкового зведення й погоди, типово 7; off вимикає обидва
+          #   змінна WEATHER             off вимикає повідомлення про погоду
 
           import datetime as dt
           import hashlib
@@ -120,13 +126,13 @@ jobs:
 
           # ------------------------------------------------------------ дані Львівобленерго
 
-          def http_get(url, binary=False, tries=3):
+          def http_get(url, binary=False, tries=3, cache_bust=True):
               last = None
               for attempt in range(tries):
                   if attempt:
                       time.sleep(4 * attempt)
                   full = url
-                  if not binary:  # обходимо кеш, щоб бачити найсвіжіший графік
+                  if not binary and cache_bust:  # обходимо кеш, щоб бачити найсвіжіший графік
                       full += ("&" if "?" in url else "?") + f"_={int(time.time())}"
                   req = urllib.request.Request(full, headers={
                       "User-Agent": USER_AGENT,
@@ -256,6 +262,243 @@ jobs:
               except Exception as e:  # noqa: BLE001
                   log_warning(f"Не вдалося завантажити картинку графіка, надішлю лише текст ({e})")
                   return None
+
+
+          # ------------------------------------------------------------ погода
+
+          # Open-Meteo: безкоштовно для некомерційного використання, без реєстрації й ключа.
+          # Беремо три найкращі моделі для Європи й рахуємо медіану: так одна модель, що помилилась,
+          # не зіпсує прогноз. ECMWF IFS 9 км, DWD ICON (Німеччина), Météo-France ARPEGE.
+          WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+          WEATHER_PLACE = ("Львові", 49.8397, 24.0297)
+          WEATHER_MODELS = ["ecmwf_ifs", "icon_seamless", "meteofrance_seamless"]
+          WEATHER_VARS = ["temperature_2m", "apparent_temperature", "precipitation", "snowfall",
+                          "wind_gusts_10m", "cloud_cover", "weather_code", "uv_index"]
+          PERIODS = [("🌅", "Ранок", "зранку", 7, 10), ("🏙", "Обід", "в обід", 12, 15), ("🌆", "Вечір", "увечері", 17, 20)]
+          # поріг температури для одягу (°C, див. "dress" нижче) -> що вдягнути
+          OUTFIT_KIDS = [
+              (-15, "пуховик або комбінезон, термобілизна й фліс, утеплені штани, тепла шапка, шарф, теплі рукавиці, зимові чоботи"),
+              (-5, "пуховик, термобілизна або тепла кофта, утеплені штани, тепла шапка, шарф, рукавиці, зимові чоботи"),
+              (2, "зимова куртка, кофта, утеплені штани, шапка, шарф, рукавиці, зимове взуття"),
+              (8, "тепла демісезонна куртка, кофта, шапка, рукавички, закрите взуття"),
+              (14, "легка куртка або вітровка, кофта, закрите взуття"),
+              (19, "кофта або худі, штани, кросівки"),
+              (24, "футболка, легка кофта з собою"),
+              (99, "футболка й шорти, панама, вода з собою"),
+          ]
+          OUTFIT_ADULTS = [
+              (-15, "пуховик, термобілизна, теплий светр, тепла шапка, шарф, теплі рукавички, зимове взуття"),
+              (-5, "пуховик або зимове пальто, светр, шапка, шарф, рукавички, зимове взуття"),
+              (2, "зимова куртка, светр, шапка, шарф, рукавички"),
+              (8, "демісезонна куртка або пальто, светр, тонка шапка"),
+              (14, "легка куртка або тренч, кофта"),
+              (19, "кофта, сорочка або легкий светр"),
+              (24, "футболка, легка кофта на вечір"),
+              (99, "легкий одяг, головний убір, вода з собою"),
+          ]
+
+
+          def fetch_weather():
+              params = {
+                  "latitude": WEATHER_PLACE[1], "longitude": WEATHER_PLACE[2],
+                  "hourly": ",".join(WEATHER_VARS), "models": ",".join(WEATHER_MODELS + ["best_match"]),
+                  "timezone": "Europe/Kyiv", "forecast_days": 3, "wind_speed_unit": "ms",
+              }
+              data = http_get(WEATHER_URL + "?" + urllib.parse.urlencode(params), cache_bust=False)
+              hourly = data.get("hourly") if isinstance(data, dict) else None
+              if not hourly or not hourly.get("time"):
+                  raise RuntimeError("Open-Meteo повернув порожній прогноз")
+              return hourly
+
+
+          def _median(values):
+              values = sorted(values)
+              n = len(values)
+              if not n:
+                  return None
+              return values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
+
+
+          def _model_values(hourly, var, i):
+              """Значення змінної на годину i від кожної моделі; якщо жодної, то від best_match."""
+              vals = []
+              for model in WEATHER_MODELS:
+                  series = hourly.get(f"{var}_{model}")
+                  if series and i < len(series) and series[i] is not None:
+                      vals.append(series[i])
+              if not vals:
+                  series = hourly.get(f"{var}_best_match") or hourly.get(var)
+                  if series and i < len(series) and series[i] is not None:
+                      vals.append(series[i])
+              return vals
+
+
+          def _hours(hourly, day, start, end):
+              prefix = day.isoformat() + "T"
+              return [i for i, t in enumerate(hourly["time"])
+                      if t.startswith(prefix) and start <= int(t[11:13]) < end]
+
+
+          def summarize_weather(hourly, idx):
+              """Зведення за кілька годин: медіана моделей, а для опадів ще й скільки моделей їх бачать."""
+              if not idx:
+                  return None
+              med = {var: [m for m in (_median(_model_values(hourly, var, i)) for i in idx) if m is not None]
+                     for var in ("temperature_2m", "apparent_temperature", "precipitation", "snowfall",
+                                 "wind_gusts_10m", "cloud_cover")}
+              if not med["temperature_2m"]:
+                  return None
+              wet_models = 0
+              for model in WEATHER_MODELS:
+                  series = hourly.get(f"precipitation_{model}") or []
+                  if sum((series[i] or 0) for i in idx if i < len(series)) >= 0.3:
+                      wet_models += 1
+              thunder = 0
+              for model in WEATHER_MODELS:
+                  series = hourly.get(f"weather_code_{model}") or []
+                  if any((series[i] or 0) >= 95 for i in idx if i < len(series)):
+                      thunder += 1
+              tmin, tmax = min(med["temperature_2m"]), max(med["temperature_2m"])
+              rain_mm = sum(med["precipitation"])
+              snow_mm = sum(med["snowfall"]) / 0.7  # сніг у см -> приблизно мм води
+              ptype = None
+              if wet_models >= 1:
+                  frac = snow_mm / rain_mm if rain_mm > 0.05 else (1.0 if tmax <= 0.5 else 0.0 if tmin >= 2 else 0.5)
+                  ptype = "сніг" if frac >= 0.7 else "дощ" if frac <= 0.2 else "мокрий сніг"
+              uv_series = hourly.get("uv_index_best_match") or hourly.get("uv_index") or []
+              uv = max([uv_series[i] for i in idx if i < len(uv_series) and uv_series[i] is not None] or [0])
+              return {
+                  "tmin": tmin, "tmax": tmax,
+                  "feels": min(med["apparent_temperature"] or med["temperature_2m"]),
+                  # одяг добираємо за серединою між реальною температурою й тим, як вона відчувається:
+                  # «відчувається» сильно залежить від вітру, і сам по собі радить одягатися надто тепло
+                  "dress": (tmin + min(med["apparent_temperature"] or med["temperature_2m"])) / 2,
+                  "ptype": ptype, "likely": wet_models >= 2, "thunder": thunder >= 2,
+                  "gust": max(med["wind_gusts_10m"] or [0]),
+                  "cloud": sum(med["cloud_cover"]) / len(med["cloud_cover"]) if med["cloud_cover"] else None,
+                  "uv": uv,
+                  "slippery": (ptype in ("дощ", "мокрий сніг") and tmin <= 0.5) or (ptype == "сніг" and tmax >= -2),
+              }
+
+
+          def _deg(value):
+              v = round(value)
+              return "0°" if v == 0 else (f"+{v}°" if v > 0 else f"−{abs(v)}°")
+
+
+          def _temp_range(s):
+              a, b = round(s["tmin"]), round(s["tmax"])
+              if a == b:
+                  return _deg(a)
+              return f"{_deg(a)[:-1]}…{_deg(b)}"
+
+
+          def _outfit(table, feels):
+              for limit, text in table:
+                  if feels <= limit:
+                      return text
+              return table[-1][1]
+
+
+          def _precip_word(s):
+              if s["thunder"]:
+                  return "гроза"
+              if not s["ptype"]:
+                  return ""
+              return s["ptype"] if s["likely"] else f"можливий {s['ptype']}"
+
+
+          def _extras(s):
+              out = []
+              if s["thunder"]:
+                  out.append("гроза: краще перечекати в приміщенні")
+              gear = {"дощ": "парасолька або дощовик, непромокальне взуття",
+                      "мокрий сніг": "непромокальні куртка й взуття",
+                      "сніг": "дітям непромокальні штани й рукавиці"}.get(s["ptype"])
+              if gear:
+                  out.append(gear if s["likely"] else "про всяк випадок " + gear)
+              if s["slippery"]:
+                  out.append("слизько: взуття з протектором")
+              if s["gust"] >= 10:
+                  out.append(f"вітер до {round(s['gust'])} м/с: капюшон або шарф")
+              if s["uv"] >= 6:
+                  out.append("сильне сонце: панама й сонцезахисний крем")
+              return out
+
+
+          def _sky(cloud):
+              if cloud is None:
+                  return ""
+              if cloud < 20:
+                  return "ясно"
+              if cloud < 50:
+                  return "мінлива хмарність"
+              if cloud < 80:
+                  return "хмарно з проясненнями"
+              return "похмуро"
+
+
+          def build_weather(hourly, day, now):
+              periods = []
+              for emoji, name, when, start, end in PERIODS:
+                  s = summarize_weather(hourly, _hours(hourly, day, start, end))
+                  if s:
+                      periods.append((emoji, name, when, start, end, s))
+              whole = summarize_weather(hourly, _hours(hourly, day, 7, 21))
+              if not periods or not whole:
+                  return None
+
+              wet = [(when, s) for _, _, when, _, _, s in periods if _precip_word(s)]
+              if wet:
+                  by_word = {}
+                  for when, s in wet:
+                      by_word.setdefault(_precip_word(s), []).append(when)
+                  precip = "; ".join(f"{w} {' та '.join(ws)}" for w, ws in by_word.items())
+              else:
+                  precip = "без опадів"
+              likely = [s for _, s in wet if s["likely"] or s["thunder"]]
+              if whole["thunder"]:
+                  icon = "⛈"
+              elif any(s["ptype"] in ("сніг", "мокрий сніг") for s in likely):
+                  icon = "🌨"
+              elif likely:
+                  icon = "🌧"
+              elif wet:
+                  icon = "🌦"
+              else:
+                  icon = {"ясно": "☀️", "мінлива хмарність": "⛅"}.get(_sky(whole["cloud"]), "☁️")
+              relative = {0: "сьогодні", 1: "завтра"}.get((day - now.date()).days, "")
+              title = f"{relative}, " if relative else ""
+              title += f"{WEEKDAYS[day.weekday()]} {day:%d.%m}"
+              sky = _sky(whole["cloud"])
+              lines = [f"{icon} <b>Погода у {WEATHER_PLACE[0]}: {title}</b>",
+                       (f"Від {_deg(whole['tmin'])} до {_deg(whole['tmax'])}" if round(whole["tmin"]) != round(whole["tmax"])
+                        else f"Близько {_deg(whole['tmin'])}") + (f", {sky}" if sky else "")
+                       + f"; {precip}. Вітер до {round(whole['gust'])} м/с.", ""]
+
+              prev = None
+              for emoji, name, when, start, end, s in periods:
+                  head = f"{emoji} <b>{name}</b> {start}–{end} · {_temp_range(s)}"
+                  if abs(s["feels"] - s["tmin"]) >= 2:
+                      head += f", відчувається {_deg(s['feels'])}"
+                  word = _precip_word(s)
+                  if word:
+                      head += f", {word}"
+                  lines.append(head)
+                  kids, adults = _outfit(OUTFIT_KIDS, s["dress"]), _outfit(OUTFIT_ADULTS, s["dress"])
+                  if prev and prev[1] == (kids, adults):
+                      lines.append(f"👕 одяг як {prev[0]}")
+                  else:
+                      lines.append(f"🧒 Дітям: {kids}")
+                      lines.append(f"🧑 Дорослим: {adults}")
+                  extras = _extras(s)
+                  if extras:
+                      lines.append("➕ " + "; ".join(extras))
+                  lines.append("")
+                  prev = (when, (kids, adults))
+              lines.append("<i>Прогноз: ECMWF, DWD ICON, Météo-France · "
+                           "<a href=\"https://open-meteo.com/\">Open-Meteo.com</a></i>")
+              return "\n".join(lines)
 
 
           # ------------------------------------------------------------ текст повідомлення
@@ -575,13 +818,10 @@ jobs:
               return DEFAULT_MORNING_HOUR
 
 
-          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR):
+          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR, weather_on=True):
               state = load_state()
               state["heartbeat"] = now.strftime("%Y-%m")  # раз на місяць комміт, щоб GitHub не вимкнув розклад
-              today = now.date()
-              today_key = today.isoformat()
               sender = Sender(token, chat_id)
-              silent = is_quiet(now)
 
               def forget(record):
                   """Прибирає з чату повідомлення, записані в record (лише якщо це той самий чат)."""
@@ -591,69 +831,10 @@ jobs:
                   record["msgs"] = []
 
               try:
-                  # графіки за минулі дні вже не актуальні: прибираємо їх із чату
-                  for key, record in state["days"].items():
-                      if key < today_key and record.get("msgs"):
-                          forget(record)
-
-                  try:
-                      days = fetch_schedules()
-                  except Exception as e:  # noqa: BLE001
-                      fails = state.get("fail_count", 0) + 1
-                      state["fail_count"] = fails
-                      text = f"Не вдалося отримати графік ({fails} раз поспіль): {e}"
-                      if fails == FAIL_ALERT_AFTER:
-                          log_error(text)
-                          try:  # одне попередження в групу; приберемо його, коли дані повернуться
-                              ids = sender.send(FAIL_NOTICE, silent=silent)
-                              state["fail_notice"] = {"msgs": ids, "chat": sender.tag}
-                          except TelegramError as te:
-                              log_warning(f"Не вдалося попередити групу: {te.description}")
-                          return 1
-                      log_warning(text)
-                      return 0
-                  state["fail_count"] = 0
-                  if state.get("fail_notice"):
-                      forget(state.pop("fail_notice"))
-
-                  days = {k: v for k, v in days.items()
-                          if 0 <= (dt.date.fromisoformat(k) - today).days <= 2 and (v["groups"] or v["image"])}
-                  if group and days and not any(group in d["groups"] for d in days.values()):
-                      log_warning(f"Групи {group} немає в графіку. Перевірте змінну LOE_GROUP (приклад: 3.2).")
-                  morning_due = (morning_hour is not None and morning_hour <= now.hour < morning_hour + MORNING_WINDOW
-                                 and state.get("morning") != today_key)
-
-                  sent = 0
-                  for key in sorted(days):
-                      day = days[key]
-                      fp = fingerprint(day, group)
-                      old = state["days"].get(key)
-                      mode = group or "*"
-                      record = {"fp": fp, "mode": mode, "groups": day["groups"], "as_of": day["as_of"]}
-                      same_mode = bool(old) and old.get("mode") == mode
-                      if old and not same_mode and not manual:
-                          # змінили LOE_GROUP: просто запамʼятовуємо, без повідомлень
-                          record.update(msgs=old.get("msgs") or [], chat=old.get("chat"))
-                          state["days"][key] = record
-                          continue
-                      changed = same_mode and old.get("fp") != fp
-                      morning = morning_due and key == today_key and has_outages(day, group)
-                      if old and not changed and not manual and not morning:
-                          continue
-                      text = build_message(key, day, (old or {}).get("groups"), group, now, changed, morning=morning)
-                      ids = sender.send(text, download_image(day["image"]), silent=silent)
-                      if old:
-                          forget(old)  # нове вже в чаті, старе про цей день прибираємо
-                      record.update(msgs=ids, chat=sender.tag)
-                      state["days"][key] = record
-                      sent += 1
-                  if morning_due:
-                      state["morning"] = today_key
-
-                  if manual and not sent:
-                      sender.send("✅ Бот працює. Зараз опублікованих графіків немає; щойно зʼявляться, надішлю сюди.")
-                  summary(f"Готово: надіслано повідомлень: {sent}." if sent else "Готово: змін у графіку немає.")
-                  return 0
+                  code = schedule_step(state, sender, forget, group, manual, now, morning_hour)
+                  if weather_on:
+                      weather_step(state, sender, forget, manual, now, morning_hour)
+                  return code
               except TelegramError as e:
                   hint = ""
                   if "chat not found" in e.description.lower():
@@ -665,7 +846,105 @@ jobs:
                   log_error(f"Telegram не прийняв повідомлення: {e.description}.{hint}")
                   return 1
               finally:
-                  save_state(state, today)
+                  save_state(state, now.date())
+
+
+          def morning_due(state, key, now, morning_hour):
+              return (morning_hour is not None and morning_hour <= now.hour < morning_hour + MORNING_WINDOW
+                      and state.get(key) != now.date().isoformat())
+
+
+          def schedule_step(state, sender, forget, group, manual, now, morning_hour):
+              """Графік відключень. Повертає 1, якщо GitHub має надіслати лист про проблему."""
+              today = now.date()
+              today_key = today.isoformat()
+              silent = is_quiet(now)
+
+              # графіки за минулі дні вже не актуальні: прибираємо їх із чату
+              for key, record in state["days"].items():
+                  if key < today_key and record.get("msgs"):
+                      forget(record)
+
+              try:
+                  days = fetch_schedules()
+              except Exception as e:  # noqa: BLE001
+                  fails = state.get("fail_count", 0) + 1
+                  state["fail_count"] = fails
+                  text = f"Не вдалося отримати графік ({fails} раз поспіль): {e}"
+                  if fails == FAIL_ALERT_AFTER:
+                      log_error(text)
+                      try:  # одне попередження в групу; приберемо його, коли дані повернуться
+                          ids = sender.send(FAIL_NOTICE, silent=silent)
+                          state["fail_notice"] = {"msgs": ids, "chat": sender.tag}
+                      except TelegramError as te:
+                          log_warning(f"Не вдалося попередити групу: {te.description}")
+                      return 1
+                  log_warning(text)
+                  return 0
+              state["fail_count"] = 0
+              if state.get("fail_notice"):
+                  forget(state.pop("fail_notice"))
+
+              days = {k: v for k, v in days.items()
+                      if 0 <= (dt.date.fromisoformat(k) - today).days <= 2 and (v["groups"] or v["image"])}
+              if group and days and not any(group in d["groups"] for d in days.values()):
+                  log_warning(f"Групи {group} немає в графіку. Перевірте змінну LOE_GROUP (приклад: 3.2).")
+              due = morning_due(state, "morning", now, morning_hour)
+
+              sent = 0
+              for key in sorted(days):
+                  day = days[key]
+                  fp = fingerprint(day, group)
+                  old = state["days"].get(key)
+                  mode = group or "*"
+                  record = {"fp": fp, "mode": mode, "groups": day["groups"], "as_of": day["as_of"]}
+                  same_mode = bool(old) and old.get("mode") == mode
+                  if old and not same_mode and not manual:
+                      # змінили LOE_GROUP: просто запамʼятовуємо, без повідомлень
+                      record.update(msgs=old.get("msgs") or [], chat=old.get("chat"))
+                      state["days"][key] = record
+                      continue
+                  changed = same_mode and old.get("fp") != fp
+                  morning = due and key == today_key and has_outages(day, group)
+                  if old and not changed and not manual and not morning:
+                      continue
+                  text = build_message(key, day, (old or {}).get("groups"), group, now, changed, morning=morning)
+                  ids = sender.send(text, download_image(day["image"]), silent=silent)
+                  if old:
+                      forget(old)  # нове вже в чаті, старе про цей день прибираємо
+                  record.update(msgs=ids, chat=sender.tag)
+                  state["days"][key] = record
+                  sent += 1
+              if due:
+                  state["morning"] = today_key
+
+              if manual and not sent:
+                  sender.send("✅ Бот працює. Зараз опублікованих графіків немає; щойно зʼявляться, надішлю сюди.")
+              summary(f"Графік: надіслано повідомлень: {sent}." if sent else "Графік: змін немає.")
+              return 0
+
+
+          def weather_step(state, sender, forget, manual, now, morning_hour):
+              """Ранкова погода окремим повідомленням. Кнопка Run workflow теж її надсилає (після 18:00 на завтра)."""
+              due = morning_due(state, "weather_morning", now, morning_hour)
+              if not (due or manual):
+                  return
+              day = now.date() if (due or now.hour < 18) else now.date() + dt.timedelta(days=1)
+              try:
+                  text = build_weather(fetch_weather(), day, now)
+              except Exception as e:  # noqa: BLE001
+                  log_warning(f"Не вдалося отримати погоду, спробую під час наступної перевірки ({e})")
+                  return
+              if not text:
+                  log_warning("У прогнозі погоди немає потрібних годин, спробую пізніше")
+                  return
+              ids = sender.send(text, silent=is_quiet(now))
+              if state.get("weather"):
+                  forget(state["weather"])  # учорашня погода вже не потрібна
+              state["weather"] = {"day": day.isoformat(), "msgs": ids, "chat": sender.tag}
+              if due:
+                  state["weather_morning"] = now.date().isoformat()
+              summary("Погода: надіслано.")
 
 
           def main():
@@ -674,13 +953,14 @@ jobs:
               group = normalize_group(os.environ.get("LOE_GROUP", ""))
               manual = os.environ.get("MANUAL_RUN", "").strip().lower() == "true"
               morning_hour = parse_morning_hour(os.environ.get("MORNING_HOUR", ""))
+              weather_on = os.environ.get("WEATHER", "").strip().lower() not in ("off", "no", "ні", "вимк", "-")
               if not token:  # без помилки, щоб GitHub не засипав листами, поки бот ще не налаштований
                   log_warning("Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   summary("❌ Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   return 0
               if not chat_id:
                   return announce_chat_ids(token)
-              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour)
+              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour, weather_on)
 
 
           if __name__ == "__main__":
