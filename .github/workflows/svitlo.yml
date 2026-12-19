@@ -2,7 +2,7 @@
 # Інструкція з налаштування: у повідомленні від Claude.
 # Що потрібно задати (Settings -> Secrets and variables -> Actions):
 #   Secrets:   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-#   Variables: LOE_GROUP (необовʼязково, напр. 3.2)
+#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (необовʼязково: 7 типово, off вимикає)
 
 name: Графік світла Львів
 
@@ -33,6 +33,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LOE_GROUP: ${{ vars.LOE_GROUP }}
+          MORNING_HOUR: ${{ vars.MORNING_HOUR }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PY'
@@ -43,7 +44,10 @@ jobs:
           #   1) бере графіки на сьогодні й завтра з api.loe.lviv.ua
           #      (те саме джерело, з якого показує графік сайт poweron.loe.lviv.ua);
           #   2) порівнює з тим, що вже надсилав (файл state.json у репозиторії);
-          #   3) якщо графік зʼявився або змінився, надсилає в сімейний чат картинку й короткий текст.
+          #   3) якщо графік зʼявився або змінився, надсилає в сімейний чат картинку й короткий текст,
+          #      а своє попереднє повідомлення про цей день видаляє (у чаті лишається тільки актуальне);
+          #   4) зранку надсилає зведення на день, якщо сьогодні є відключення;
+          #   5) якщо близько години не може отримати графік, попереджає групу.
           #
           # Лише стандартна бібліотека Python, нічого встановлювати не треба.
           #
@@ -51,8 +55,10 @@ jobs:
           #   секрет TELEGRAM_BOT_TOKEN  токен бота від @BotFather (обовʼязково)
           #   секрет TELEGRAM_CHAT_ID    ID сімейного чату (бот сам підкаже його, див. інструкцію)
           #   змінна LOE_GROUP           ваша група, напр. 3.2 (необовʼязково; без неї бот пише про всі групи)
+          #   змінна MORNING_HOUR        година ранкового зведення, типово 7; off вимикає зведення
 
           import datetime as dt
+          import hashlib
           import html
           import json
           import os
@@ -73,7 +79,12 @@ jobs:
           STATE_FILE = os.environ.get("STATE_FILE") or "state.json"
           USER_AGENT = "Mozilla/5.0 (compatible; family-svitlo-bot)"
           QUIET_FROM, QUIET_TO = 23, 7  # з 23:00 до 07:00 повідомлення приходять без звуку
-          FAIL_ALERT_AFTER = 6  # стільки невдалих перевірок поспіль (близько години), і GitHub надішле лист
+          FAIL_ALERT_AFTER = 6  # стільки невдалих перевірок поспіль (близько години): попередження в групу й лист від GitHub
+          DEFAULT_MORNING_HOUR = 7
+          MORNING_WINDOW = 4  # якщо GitHub довго не запускав бота, після 11:00 «доброго ранку» вже не надсилаємо
+          FAIL_NOTICE = ("⚠️ Не можу отримати графік уже близько години. Поки що дивіться "
+                         f"<a href=\"{SITE}\">poweron.loe.lviv.ua</a>.\n"
+                         "Щойно дані знову зʼявляться, це повідомлення зникне.")
           WEEKDAYS = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
 
           DATE_RE = re.compile(r"^Графік.*?(\d{2})\.(\d{2})\.(\d{4})", re.I)
@@ -201,22 +212,36 @@ jobs:
               return items
 
 
+          def parse_checked(item):
+              """Як parse_item, але якщо в тексті є групи, а прочитати їх не вдалося, значить сайт змінив формат."""
+              days = parse_item(item)
+              text = " ".join(html_to_lines(item.get("rawHtml") or item.get("rawMobileHtml") or ""))
+              if re.search(r"Груп[аи]\W{0,3}\d+[.,]\d+", text) and not any(d["groups"] for d in days.values()):
+                  raise ValueError("формат графіка на сайті змінився, бот не може його прочитати")
+              return days
+
+
           def fetch_schedules():
               days, failed = {}, False
               for i, url in enumerate(ITEM_URLS):
                   if i:
                       time.sleep(1)
                   try:
-                      for key, value in parse_item(http_get(url)).items():
-                          days.setdefault(key, value)
+                      payload = http_get(url)
                   except Exception as e:  # noqa: BLE001
                       print(f"[увага] {e}", file=sys.stderr)
                       failed = True
+                      continue
+                  for item in top_level_items(payload):
+                      for key, value in parse_checked(item).items():
+                          days.setdefault(key, value)
               if failed:
                   try:
                       for item in top_level_items(http_get(MENU_URL)):
-                          for key, value in parse_item(item).items():
+                          for key, value in parse_checked(item).items():
                               days.setdefault(key, value)
+                  except ValueError:
+                      raise
                   except Exception as e:  # noqa: BLE001
                       if not days:
                           raise RuntimeError(f"сайт Львівобленерго не відповідає ({e})") from None
@@ -276,6 +301,13 @@ jobs:
               return f"{relative}, {base}" if relative else base
 
 
+          def has_outages(day, group):
+              groups = day["groups"]
+              if group and group in groups:
+                  return bool(intervals(groups[group]))
+              return any(intervals(text) for text in groups.values())
+
+
           def fingerprint(day, group):
               groups = day["groups"]
               if group and group in groups:
@@ -285,10 +317,16 @@ jobs:
               return "img:" + (day.get("image") or "")
 
 
-          def build_message(key, day, old_groups, group, now, changed):
+          def build_message(key, day, old_groups, group, now, changed, morning=False):
               esc = html.escape
               title = day_title(key, now)
-              lines = [f"🔄 <b>Графік на {title} змінено</b>" if changed else f"⚡ <b>Графік на {title}</b>", ""]
+              if changed:
+                  head = f"🔄 <b>Графік на {title} змінено</b>"
+              elif morning:
+                  head = f"☀️ <b>Доброго ранку! Графік на {title}</b>"
+              else:
+                  head = f"⚡ <b>Графік на {title}</b>"
+              lines = [head, ""]
               groups = day["groups"]
 
               if group and group in groups:
@@ -409,22 +447,45 @@ jobs:
                       log_warning(f"Чат отримав новий ID: {new_id}. Оновіть секрет TELEGRAM_CHAT_ID на це число.")
                       return tg_call(self.token, method, dict(fields, chat_id=self.chat_id), files)
 
+              @property
+              def tag(self):
+                  """Відбиток чату: щоб ніколи не видаляти повідомлення в іншому чаті, якщо ID змінять."""
+                  return hashlib.sha256(str(self.chat_id).encode()).hexdigest()[:12]
+
               def send(self, text, photo=None, silent=False):
+                  """Надсилає повідомлення; повертає ID надісланих повідомлень (щоб потім їх прибрати)."""
                   base = {"parse_mode": "HTML", "disable_notification": "true" if silent else "false"}
+                  ids = []
                   if photo:
                       fields = dict(base)
                       caption_fits = _plain_len(text) <= 1000
                       if caption_fits:
                           fields["caption"] = text
                       try:
-                          self._call("sendPhoto", fields, {"photo": ("grafik.png", photo, "image/png")})
+                          ids.append(_message_id(self._call("sendPhoto", fields,
+                                                            {"photo": ("grafik.png", photo, "image/png")})))
                           if caption_fits:
-                              return
+                              return [i for i in ids if i]
                       except TelegramError as e:
                           if e.code != 400 or "chat" in e.description.lower():
                               raise
                           log_warning(f"Картинку не прийнято ({e.description}), надсилаю лише текст")
-                  self._call("sendMessage", dict(base, text=text, link_preview_options='{"is_disabled": true}'))
+                  ids.append(_message_id(self._call("sendMessage",
+                                                    dict(base, text=text, link_preview_options='{"is_disabled": true}'))))
+                  return [i for i in ids if i]
+
+              def delete(self, ids):
+                  """Видаляє свої повідомлення. Telegram дозволяє це протягом 48 годин; помилки не страшні."""
+                  for message_id in ids:
+                      try:
+                          tg_call(self.token, "deleteMessage", {"chat_id": self.chat_id, "message_id": message_id})
+                      except TelegramError as e:
+                          print(f"[інфо] не вдалося видалити старе повідомлення: {e.description}")
+
+
+          def _message_id(response):
+              result = (response or {}).get("result")
+              return result.get("message_id") if isinstance(result, dict) else None
 
 
           def is_quiet(now):
@@ -505,13 +566,36 @@ jobs:
               return f"{int(m.group(1))}.{int(m.group(2))}" if m else ""
 
 
-          def check(token, chat_id, group, manual, now):
+          def parse_morning_hour(raw):
+              raw = (raw or "").strip().lower()
+              if raw in ("off", "no", "ні", "вимк", "-"):
+                  return None
+              if raw.isdigit() and 0 <= int(raw) <= 23:
+                  return int(raw)
+              return DEFAULT_MORNING_HOUR
+
+
+          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR):
               state = load_state()
               state["heartbeat"] = now.strftime("%Y-%m")  # раз на місяць комміт, щоб GitHub не вимкнув розклад
               today = now.date()
+              today_key = today.isoformat()
               sender = Sender(token, chat_id)
               silent = is_quiet(now)
+
+              def forget(record):
+                  """Прибирає з чату повідомлення, записані в record (лише якщо це той самий чат)."""
+                  ids = record.get("msgs") or []
+                  if ids and record.get("chat") == sender.tag:
+                      sender.delete(ids)
+                  record["msgs"] = []
+
               try:
+                  # графіки за минулі дні вже не актуальні: прибираємо їх із чату
+                  for key, record in state["days"].items():
+                      if key < today_key and record.get("msgs"):
+                          forget(record)
+
                   try:
                       days = fetch_schedules()
                   except Exception as e:  # noqa: BLE001
@@ -520,15 +604,24 @@ jobs:
                       text = f"Не вдалося отримати графік ({fails} раз поспіль): {e}"
                       if fails == FAIL_ALERT_AFTER:
                           log_error(text)
+                          try:  # одне попередження в групу; приберемо його, коли дані повернуться
+                              ids = sender.send(FAIL_NOTICE, silent=silent)
+                              state["fail_notice"] = {"msgs": ids, "chat": sender.tag}
+                          except TelegramError as te:
+                              log_warning(f"Не вдалося попередити групу: {te.description}")
                           return 1
                       log_warning(text)
                       return 0
                   state["fail_count"] = 0
+                  if state.get("fail_notice"):
+                      forget(state.pop("fail_notice"))
 
                   days = {k: v for k, v in days.items()
                           if 0 <= (dt.date.fromisoformat(k) - today).days <= 2 and (v["groups"] or v["image"])}
                   if group and days and not any(group in d["groups"] for d in days.values()):
                       log_warning(f"Групи {group} немає в графіку. Перевірте змінну LOE_GROUP (приклад: 3.2).")
+                  morning_due = (morning_hour is not None and morning_hour <= now.hour < morning_hour + MORNING_WINDOW
+                                 and state.get("morning") != today_key)
 
                   sent = 0
                   for key in sorted(days):
@@ -539,15 +632,23 @@ jobs:
                       record = {"fp": fp, "mode": mode, "groups": day["groups"], "as_of": day["as_of"]}
                       same_mode = bool(old) and old.get("mode") == mode
                       if old and not same_mode and not manual:
-                          state["days"][key] = record  # змінили LOE_GROUP: просто запамʼятовуємо, без повідомлень
+                          # змінили LOE_GROUP: просто запамʼятовуємо, без повідомлень
+                          record.update(msgs=old.get("msgs") or [], chat=old.get("chat"))
+                          state["days"][key] = record
                           continue
                       changed = same_mode and old.get("fp") != fp
-                      if old and not changed and not manual:
+                      morning = morning_due and key == today_key and has_outages(day, group)
+                      if old and not changed and not manual and not morning:
                           continue
-                      text = build_message(key, day, (old or {}).get("groups"), group, now, changed)
-                      sender.send(text, download_image(day["image"]), silent=silent)
+                      text = build_message(key, day, (old or {}).get("groups"), group, now, changed, morning=morning)
+                      ids = sender.send(text, download_image(day["image"]), silent=silent)
+                      if old:
+                          forget(old)  # нове вже в чаті, старе про цей день прибираємо
+                      record.update(msgs=ids, chat=sender.tag)
                       state["days"][key] = record
                       sent += 1
+                  if morning_due:
+                      state["morning"] = today_key
 
                   if manual and not sent:
                       sender.send("✅ Бот працює. Зараз опублікованих графіків немає; щойно зʼявляться, надішлю сюди.")
@@ -572,13 +673,14 @@ jobs:
               chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
               group = normalize_group(os.environ.get("LOE_GROUP", ""))
               manual = os.environ.get("MANUAL_RUN", "").strip().lower() == "true"
+              morning_hour = parse_morning_hour(os.environ.get("MORNING_HOUR", ""))
               if not token:  # без помилки, щоб GitHub не засипав листами, поки бот ще не налаштований
                   log_warning("Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   summary("❌ Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   return 0
               if not chat_id:
                   return announce_chat_ids(token)
-              return check(token, chat_id, group, manual, dt.datetime.now(KYIV))
+              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour)
 
 
           if __name__ == "__main__":
