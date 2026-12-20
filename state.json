@@ -41,17 +41,19 @@
    },
    "mode": "*",
    "msgs": [
-    15
+    16
    ]
   }
  },
  "fail_count": 0,
  "heartbeat": "2026-12",
+ "morning": "2026-12-20",
  "weather": {
   "chat": "81dfbf4bc5b0",
-  "day": "2026-12-19",
+  "day": "2026-12-20",
   "msgs": [
-   13
+   17
   ]
- }
+ },
+ "weather_morning": "2026-12-20"
 }
