@@ -2,7 +2,7 @@
 # Інструкція з налаштування: у повідомленні від Claude.
 # Що потрібно задати (Settings -> Secrets and variables -> Actions):
 #   Secrets:   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (7 типово, off вимикає), WEATHER (off вимикає погоду), RATES (off прибирає курси)
+#   Variables: LOE_GROUP (необовʼязково, напр. 3.2), MORNING_HOUR (7 типово, off вимикає), WEATHER (off вимикає погоду), RATES (off прибирає курси), WEATHER_BACKUP (met: запасна погода)
 
 name: Графік світла Львів
 
@@ -18,11 +18,11 @@ on:
   workflow_dispatch:
     inputs:
       trigger:
-        description: "manual: надіслати графік і погоду зараз; auto: звичайна перевірка"
+        description: "manual: надіслати графік і погоду зараз; auto: звичайна перевірка; test-met: погода з MET Norway"
         required: false
         default: manual
         type: choice
-        options: [manual, auto]
+        options: [manual, auto, test-met]
 
 permissions:
   contents: write  # лише щоб зберігати state.json (памʼять бота) у репозиторії
@@ -48,6 +48,8 @@ jobs:
           MORNING_HOUR: ${{ vars.MORNING_HOUR }}
           WEATHER: ${{ vars.WEATHER }}
           RATES: ${{ vars.RATES }}
+          WEATHER_BACKUP: ${{ vars.WEATHER_BACKUP }}
+          TEST_BACKUP: ${{ github.event_name == 'workflow_dispatch' && inputs.trigger == 'test-met' }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.trigger != 'auto' }}
         run: |
           python3 - <<'PY'
@@ -74,11 +76,17 @@ jobs:
           #   змінна MORNING_HOUR        година ранкового зведення й погоди, типово 7; off вимикає обидва
           #   змінна WEATHER             off вимикає повідомлення про погоду
           #   змінна RATES               off прибирає курси валют із ранкового повідомлення
+          #   змінна WEATHER_BACKUP      met: запасне джерело погоди MET Norway, якщо Open-Meteo не відповів.
+          #                              Вмикайте лише після того, як прочитали й прийняли їхні умови:
+          #                              https://docs.api.met.no/doc/TermsOfService
 
           import datetime as dt
+          import email.utils
+          import gzip
           import hashlib
           import html
           import json
+          import math
           import os
           import re
           import sys
@@ -87,6 +95,7 @@ jobs:
           import urllib.parse
           import urllib.request
           import uuid
+          import zlib
           from zoneinfo import ZoneInfo
 
           KYIV = ZoneInfo("Europe/Kyiv")
@@ -313,6 +322,123 @@ jobs:
               return hourly
 
 
+          # ------------------------------------------------------------ запасне джерело: MET Norway
+
+          # Норвезький метеорологічний інститут, безкоштовно й без ключа, ліцензія CC BY 4.0.
+          # Їхні умови (https://docs.api.met.no/doc/TermsOfService), яких бот дотримується:
+          #   User-Agent з назвою застосунку й контактом (посилання на публічний репозиторій GitHub);
+          #   координати не точніше 4 знаків; HTTPS, редиректи й gzip; не повторювати запит до часу з Expires;
+          #   статус 203 означає застарілий продукт (бот попереджає); на 429 бот робить паузу.
+          MET_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
+          MET_BACKOFF = 3600  # пауза після 429/403, секунд
+
+
+          def met_user_agent():
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              return f"svitlo-family-bot/1.0 https://github.com/{repo}" if repo else ""
+
+
+          def _met_request(url, user_agent):
+              req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate",
+                                                         "Accept": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as resp:  # urllib сам іде за редиректами
+                  raw = resp.read(5_000_000)
+                  encoding = (resp.headers.get("Content-Encoding") or "").lower()
+                  return resp.status, raw, encoding, resp.headers.get("Expires")
+
+
+          def fetch_met(state, now):
+              """Повертає прогноз у тому ж вигляді, що й Open-Meteo, або None. Не більше одного запиту за запуск."""
+              user_agent = met_user_agent()
+              if not user_agent:
+                  log_warning("MET Norway: немає назви репозиторію для User-Agent, запасне джерело пропущено")
+                  return None
+              not_before = state.get("met_not_before") or 0
+              if now.timestamp() < not_before:
+                  log_warning("MET Norway: ще рано повторювати запит (так вимагають їхні правила), пропускаю")
+                  return None
+              url = f"{MET_URL}?lat={WEATHER_PLACE[1]:.4f}&lon={WEATHER_PLACE[2]:.4f}"
+              try:
+                  status, raw, encoding, expires = _met_request(url, user_agent)
+              except urllib.error.HTTPError as e:
+                  if e.code in (403, 429):
+                      state["met_not_before"] = now.timestamp() + MET_BACKOFF
+                  log_warning(f"MET Norway відповів HTTP {e.code}")
+                  return None
+              except (urllib.error.URLError, TimeoutError, OSError) as e:
+                  log_warning(f"MET Norway недоступний ({e})")
+                  return None
+              if encoding == "gzip":
+                  raw = gzip.decompress(raw)
+              elif encoding == "deflate":
+                  raw = zlib.decompress(raw)
+              if status == 203:
+                  log_warning("MET Norway: ця версія API застаріла (статус 203), бота треба оновити")
+              if expires:
+                  try:
+                      state["met_not_before"] = email.utils.parsedate_to_datetime(expires).timestamp()
+                  except (TypeError, ValueError):
+                      pass
+              try:
+                  return met_to_hourly(json.loads(raw.decode("utf-8")))
+              except (ValueError, KeyError, TypeError) as e:
+                  log_warning(f"MET Norway: не вдалося прочитати прогноз ({e})")
+                  return None
+
+
+          def _apparent(temp, humidity, wind):
+              """«Відчувається як» за формулою Бюро метеорології Австралії (температура, вологість, вітер)."""
+              if temp is None:
+                  return None
+              if humidity is None or wind is None:
+                  return temp
+              vapour = humidity / 100 * 6.105 * math.exp(17.27 * temp / (237.7 + temp))
+              return temp + 0.33 * vapour - 0.70 * wind - 4.0
+
+
+          def met_to_hourly(data):
+              """Перетворює locationforecast у погодинний словник, як у Open-Meteo (той самий ряд для всіх моделей)."""
+              rows = {}
+              for entry in data["properties"]["timeseries"]:
+                  start = dt.datetime.fromisoformat(entry["time"].replace("Z", "+00:00")).astimezone(KYIV)
+                  block = entry.get("data") or {}
+                  inst = (block.get("instant") or {}).get("details") or {}
+                  span, nxt = (1, block.get("next_1_hours")) if block.get("next_1_hours") else (6, block.get("next_6_hours"))
+                  nxt = nxt or {}
+                  details, symbol = nxt.get("details") or {}, (nxt.get("summary") or {}).get("symbol_code") or ""
+                  precip = (details.get("precipitation_amount") or 0.0) / span
+                  snow_share = 1.0 if "snow" in symbol and "sleet" not in symbol else 0.5 if "sleet" in symbol else 0.0
+                  thunder = "thunder" in symbol or (details.get("probability_of_thunder") or 0) >= 30
+                  temp, wind = inst.get("air_temperature"), inst.get("wind_speed")
+                  cloud = inst.get("cloud_area_fraction")
+                  uv = inst.get("ultraviolet_index_clear_sky")
+                  if uv is not None and cloud is not None and cloud > 80:
+                      uv *= 0.5  # UV «для ясного неба»; під щільними хмарами він значно менший
+                  row = {
+                      "temperature_2m": temp,
+                      "apparent_temperature": _apparent(temp, inst.get("relative_humidity"), wind),
+                      "precipitation": precip,
+                      "snowfall": precip * snow_share * 0.7,  # мм води -> см снігу, як у Open-Meteo
+                      "wind_gusts_10m": inst.get("wind_speed_of_gust") or (wind * 1.5 if wind is not None else None),
+                      "cloud_cover": cloud,
+                      "weather_code": 95 if thunder else 3,
+                      "uv_index": uv,
+                  }
+                  for h in range(span):  # далекий прогноз іде кроком 6 годин: розтягуємо на кожну годину
+                      key = (start + dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:00")
+                      if h == 0:
+                          rows[key] = row  # дані саме на цю годину важливіші за розтягнутий 6-годинний крок
+                      else:
+                          rows.setdefault(key, row)
+              times = sorted(rows)
+              hourly = {"time": times}
+              for var in WEATHER_VARS:
+                  series = [rows[t].get(var) for t in times]
+                  for model in WEATHER_MODELS + ["best_match"]:
+                      hourly[f"{var}_{model}"] = series
+              return hourly
+
+
           def _median(values):
               values = sorted(values)
               n = len(values)
@@ -440,7 +566,7 @@ jobs:
               return "похмуро"
 
 
-          def build_weather(hourly, day, now, extra=None):
+          def build_weather(hourly, day, now, extra=None, source="openmeteo"):
               periods = []
               for emoji, name, when, start, end in PERIODS:
                   s = summarize_weather(hourly, _hours(hourly, day, start, end))
@@ -496,8 +622,12 @@ jobs:
                   prev = (when, wear)
               if extra:
                   lines += [extra, ""]
-              lines.append("<i>Прогноз: ECMWF, DWD ICON, Météo-France · "
-                           "<a href=\"https://open-meteo.com/\">Open-Meteo.com</a></i>")
+              if source == "met":
+                  lines.append("<i>Прогноз: <a href=\"https://www.met.no/en\">MET Norway</a>, "
+                               "<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>, опрацьовано ботом</i>")
+              else:
+                  lines.append("<i>Прогноз: ECMWF, DWD ICON, Météo-France · "
+                               "<a href=\"https://open-meteo.com/\">Open-Meteo.com</a></i>")
               return "\n".join(lines)
 
 
@@ -892,7 +1022,8 @@ jobs:
               return DEFAULT_MORNING_HOUR
 
 
-          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR, weather_on=True, rates_on=True):
+          def check(token, chat_id, group, manual, now, morning_hour=DEFAULT_MORNING_HOUR, weather_on=True, rates_on=True,
+                    backup="", test_backup=False):
               state = load_state()
               state["heartbeat"] = now.strftime("%Y-%m")  # раз на місяць комміт, щоб GitHub не вимкнув розклад
               sender = Sender(token, chat_id)
@@ -907,7 +1038,7 @@ jobs:
               try:
                   code = schedule_step(state, sender, forget, group, manual, now, morning_hour)
                   if weather_on:
-                      weather_step(state, sender, forget, manual, now, morning_hour, rates_on)
+                      weather_step(state, sender, forget, manual, now, morning_hour, rates_on, backup, test_backup)
                   return code
               except TelegramError as e:
                   hint = ""
@@ -998,22 +1129,30 @@ jobs:
               return 0
 
 
-          def weather_step(state, sender, forget, manual, now, morning_hour, rates_on=True):
+          def weather_step(state, sender, forget, manual, now, morning_hour, rates_on=True, backup="", test_backup=False):
               """Ранкова погода окремим повідомленням. Кнопка Run workflow теж її надсилає (після 18:00 на завтра)."""
               due = morning_due(state, "weather_morning", now, morning_hour)
               if not (due or manual):
                   return
               day = now.date() if (due or now.hour < 18) else now.date() + dt.timedelta(days=1)
-              try:
-                  hourly = fetch_weather()
-              except Exception as e:  # noqa: BLE001
-                  if "429" in str(e):
-                      # безкоштовний ліміт Open-Meteo рахується на IP-адресу, а сервери GitHub спільні з іншими людьми:
-                      # наступний запуск зазвичай отримує іншу адресу
-                      log_warning("Open-Meteo: денний ліміт для цієї адреси сервера GitHub вичерпано, "
-                                  "спробую під час наступної перевірки")
-                  else:
-                      log_warning(f"Не вдалося отримати погоду, спробую під час наступної перевірки ({e})")
+              hourly, source = None, "openmeteo"
+              if test_backup:  # кнопка Run workflow з вибором test-met: перевірити запасне джерело
+                  if backup != "met":
+                      log_warning("Перевірка MET Norway: спершу додайте змінну WEATHER_BACKUP=met (після прийняття їхніх умов)")
+                      return
+              else:
+                  try:
+                      hourly = fetch_weather()
+                  except Exception as e:  # noqa: BLE001
+                      if "429" in str(e):
+                          # безкоштовний ліміт Open-Meteo рахується на IP-адресу, а сервери GitHub спільні з іншими людьми
+                          log_warning("Open-Meteo: денний ліміт для цієї адреси сервера GitHub вичерпано")
+                      else:
+                          log_warning(f"Open-Meteo не відповів ({e})")
+              if hourly is None and backup == "met":
+                  hourly, source = fetch_met(state, now), "met"
+              if hourly is None:
+                  log_warning("Погоду не отримано, спробую під час наступної перевірки")
                   return
               extra = None
               if rates_on:
@@ -1021,7 +1160,7 @@ jobs:
                       extra = build_rates(fetch_rates(now.date()))
                   except Exception as e:  # noqa: BLE001
                       log_warning(f"Курси валют пропущено ({e})")
-              text = build_weather(hourly, day, now, extra)
+              text = build_weather(hourly, day, now, extra, source)
               if not text:
                   log_warning("У прогнозі погоди немає потрібних годин, спробую пізніше")
                   return
@@ -1031,7 +1170,7 @@ jobs:
               state["weather"] = {"day": day.isoformat(), "msgs": ids, "chat": sender.tag}
               if due:
                   state["weather_morning"] = now.date().isoformat()
-              summary("Погода: надіслано.")
+              summary("Погода: надіслано" + (" (MET Norway)." if source == "met" else "."))
 
 
           def main():
@@ -1042,13 +1181,16 @@ jobs:
               morning_hour = parse_morning_hour(os.environ.get("MORNING_HOUR", ""))
               weather_on = os.environ.get("WEATHER", "").strip().lower() not in ("off", "no", "ні", "вимк", "-")
               rates_on = os.environ.get("RATES", "").strip().lower() not in ("off", "no", "ні", "вимк", "-")
+              backup = os.environ.get("WEATHER_BACKUP", "").strip().lower()
+              test_backup = os.environ.get("TEST_BACKUP", "").strip().lower() == "true"
               if not token:  # без помилки, щоб GitHub не засипав листами, поки бот ще не налаштований
                   log_warning("Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   summary("❌ Немає секрету TELEGRAM_BOT_TOKEN. Додайте його: Settings → Secrets and variables → Actions.")
                   return 0
               if not chat_id:
                   return announce_chat_ids(token)
-              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour, weather_on, rates_on)
+              return check(token, chat_id, group, manual, dt.datetime.now(KYIV), morning_hour, weather_on, rates_on,
+                           backup, test_backup)
 
 
           if __name__ == "__main__":
