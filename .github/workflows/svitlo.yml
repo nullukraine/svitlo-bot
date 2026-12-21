@@ -12,7 +12,17 @@ on:
     - cron: "4,14,24,34,44,54 * * * *"
     # 07:01 за Києвом: ранкове зведення й погода (04:01 UTC улітку, 05:01 UTC узимку)
     - cron: "1 4,5 * * *"
-  workflow_dispatch:  # кнопка Run workflow: надіслати поточний графік просто зараз
+  # Run workflow: кнопка вручну (manual: надіслати все просто зараз)
+  # або зовнішній запуск з cron-job.org кожні 10 хвилин (auto: звичайна перевірка).
+  # Розклад GitHub вище лишається запасним: GitHub часто його пропускає.
+  workflow_dispatch:
+    inputs:
+      trigger:
+        description: "manual: надіслати графік і погоду зараз; auto: звичайна перевірка"
+        required: false
+        default: manual
+        type: choice
+        options: [manual, auto]
 
 permissions:
   contents: write  # лише щоб зберігати state.json (памʼять бота) у репозиторії
@@ -38,7 +48,7 @@ jobs:
           MORNING_HOUR: ${{ vars.MORNING_HOUR }}
           WEATHER: ${{ vars.WEATHER }}
           RATES: ${{ vars.RATES }}
-          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.trigger != 'auto' }}
         run: |
           python3 - <<'PY'
           #!/usr/bin/env python3
@@ -997,7 +1007,13 @@ jobs:
               try:
                   hourly = fetch_weather()
               except Exception as e:  # noqa: BLE001
-                  log_warning(f"Не вдалося отримати погоду, спробую під час наступної перевірки ({e})")
+                  if "429" in str(e):
+                      # безкоштовний ліміт Open-Meteo рахується на IP-адресу, а сервери GitHub спільні з іншими людьми:
+                      # наступний запуск зазвичай отримує іншу адресу
+                      log_warning("Open-Meteo: денний ліміт для цієї адреси сервера GitHub вичерпано, "
+                                  "спробую під час наступної перевірки")
+                  else:
+                      log_warning(f"Не вдалося отримати погоду, спробую під час наступної перевірки ({e})")
                   return
               extra = None
               if rates_on:
